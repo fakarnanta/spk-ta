@@ -112,7 +112,7 @@ def compute_product(
     sales = np.asarray(values, dtype=float)
     promotion_values = np.asarray(promos, dtype=float)
     extra_df = (
-        pd.DataFrame(list(extra_values), columns=list(extra_cols), dtype=float)
+        pd.DataFrame(dict(zip(extra_cols, extra_values)), dtype=float)
         if extra_cols
         else None
     )

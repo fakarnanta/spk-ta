@@ -14,6 +14,7 @@ from forecast_metrics import spec_score
 
 st.set_page_config(page_title="Forecast Penjualan", page_icon="📈", layout="wide")
 
+
 def show_df(obj, **kwargs):
     try:
         return st.dataframe(obj, width="stretch", hide_index=True, **kwargs)
@@ -94,7 +95,23 @@ def croston_sba_forecast(history, alpha=0.1):
     return max((1.0 - alpha / 2.0) * demand_size / max(interval, 1e-9), 0.0)
 
 
-CONFIG_VERSION = "2026-11-25-dynamic-exog-hurdle-shos"
+CONFIG_VERSION = "2026-11-29-rolling-spec-rop-fix"
+
+
+def spec_score_rolling(actual, predicted, block_size=7):
+    actual = np.asarray(actual, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+    if actual.size == 0:
+        return float("nan")
+    step = max(int(block_size), 1)
+    if actual.size <= step:
+        return float(spec_score(actual, predicted))
+    scores = [
+        float(spec_score(actual[start : start + step], predicted[start : start + step]))
+        for start in range(0, actual.size, step)
+    ]
+    finite_scores = [score for score in scores if np.isfinite(score)]
+    return float(np.mean(finite_scores)) if finite_scores else float("nan")
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -119,28 +136,28 @@ def compute_product(
     return fit_predict_series(sales, promotion_values, horizon, heavy, next_promo, extra_df=extra_df)
 
 
-def tune_smoothing_parameters(values, train_end, use_shos, heavy=False):
+def tune_smoothing_parameters(values, train_end, use_shos, heavy=False, block_size=7):
     values = np.asarray(values, dtype=float)
     step = 0.05 if heavy else 0.1
-    alpha_values = np.round(np.arange(0.1, 0.9001, step), 2)
-    beta_values = np.round(np.arange(0.1, 0.9001, step), 2)
-    k_values = np.round(np.arange(0.0, 0.2001, step), 2) if use_shos else [0.0]
+    alpha_values = np.round(np.arange(0.05, 0.5001, step), 2)
+    beta_values = np.round(np.arange(0.05, 0.5001, step), 2)
+    k_values = np.round(np.arange(0.0, 0.2501, 0.05), 2) if use_shos else [0.0]
     validation_start = max(3, train_end - max(1, math.ceil(train_end * 0.2)))
-    validation_periods = range(validation_start, train_end)
-    if not validation_periods:
-        validation_periods = range(max(1, train_end - 1), train_end)
+    if validation_start >= train_end:
+        validation_start = max(1, train_end - 1)
 
     best = None
     for alpha, beta, k in product(alpha_values, beta_values, k_values):
         q, z = shos_states(values[:train_end], alpha, beta, k)
         forecast = q * z
-        score = spec_score(
+        score = spec_score_rolling(
             values[validation_start:train_end],
             forecast[validation_start:train_end],
+            block_size=block_size,
         )
         if best is None or score < best[0]:
             best = (score, float(alpha), float(beta), float(k))
-    return {"alpha": best[1], "beta": best[2], "k": best[3], "SPEC": best[0]}
+    return {"alpha": best[1], "beta": best[2], "k": best[3], "SPEC": round(best[0], 4)}
 
 
 def make_features(
@@ -249,7 +266,7 @@ def new_lgbm_classifier(params=None):
 
 def spec_grid_scorer(estimator, features, targets):
     predictions = np.maximum(estimator.predict(features), 0.0)
-    return -spec_score(targets, predictions)
+    return -spec_score_rolling(targets, predictions, block_size=7)
 
 
 def tune_lgbm_regressor(features, targets, heavy=False):
@@ -413,8 +430,8 @@ def fit_predict_series(sales, promotions, horizon=7, heavy=False, next_promo=0.0
     split = size - holdout
     validation_actual = sales[split:]
     validation_periods = np.arange(split, size)
-    tsb_params = tune_smoothing_parameters(sales, split, use_shos=False, heavy=heavy)
-    shos_params = tune_smoothing_parameters(sales, split, use_shos=True, heavy=heavy)
+    tsb_params = tune_smoothing_parameters(sales, split, use_shos=False, heavy=heavy, block_size=horizon)
+    shos_params = tune_smoothing_parameters(sales, split, use_shos=True, heavy=heavy, block_size=horizon)
 
     baseline_names = ["TSB", "SHOS", "Croston-SBA", "Naive", "Moving average (4)"]
     full_predictions = {name: np.full(size, np.nan) for name in baseline_names}
@@ -445,7 +462,9 @@ def fit_predict_series(sales, promotions, horizon=7, heavy=False, next_promo=0.0
     tuning_details = {"TSB": tsb_params, "SHOS": shos_params}
     for model_name in baseline_names:
         validation_predictions[model_name] = full_predictions[model_name][split:]
-        candidate_specs[model_name] = spec_score(validation_actual, validation_predictions[model_name])
+        candidate_specs[model_name] = spec_score_rolling(
+            validation_actual, validation_predictions[model_name], block_size=horizon
+        )
 
     if size >= 30:
         variants = {
@@ -502,7 +521,9 @@ def fit_predict_series(sales, promotions, horizon=7, heavy=False, next_promo=0.0
             history_prediction[split:] = validation_forecast
             full_predictions[model_name] = history_prediction
             validation_predictions[model_name] = validation_forecast
-            candidate_specs[model_name] = spec_score(validation_actual, validation_forecast)
+            candidate_specs[model_name] = spec_score_rolling(
+                validation_actual, validation_forecast, block_size=horizon
+            )
 
             all_features, all_targets = build_training_data(
                 sales, promotions, use_shos, feature_shos_params, extra_df=extra_df
@@ -549,28 +570,25 @@ def fit_predict_series(sales, promotions, horizon=7, heavy=False, next_promo=0.0
 def calculate_reorder_point(sales, lead_time, service_level, future_forecast):
     sales = np.asarray(sales, dtype=float)
     lead_time = int(lead_time)
-    if len(sales) >= 10:
-        lt_demand = np.convolve(sales, np.ones(lead_time, dtype=float), "valid")
-        empirical_rop = float(np.quantile(lt_demand, service_level)) if len(lt_demand) else 0.0
-        fc = np.asarray(future_forecast, dtype=float)
-        if len(fc) < lead_time:
-            fc = np.pad(fc, (0, lead_time - len(fc)), mode="edge")
-        expected_lt_demand = float(fc[:lead_time].sum())
-        reorder_point = max(empirical_rop, expected_lt_demand)
-        safety_stock = max(reorder_point - expected_lt_demand, 0.0)
-        return reorder_point, safety_stock
-
-    demand_std = float(np.std(sales, ddof=1)) if len(sales) > 1 else 0.0
-    z_service = NormalDist().inv_cdf(service_level)
     fc = np.asarray(future_forecast, dtype=float)
     if len(fc) < lead_time:
         fc = np.pad(fc, (0, lead_time - len(fc)), mode="edge")
-    expected_lt_demand = float(fc[:lead_time].sum())
-    safety_stock = z_service * demand_std * math.sqrt(lead_time)
-    return max(expected_lt_demand + safety_stock, 0.0), safety_stock
+    expected_lt_demand = float(np.maximum(fc[:lead_time], 0.0).sum())
+
+    if len(sales) >= 10:
+        lt_demand = np.convolve(sales, np.ones(lead_time, dtype=float), "valid")
+        empirical_rop = float(np.quantile(lt_demand, service_level)) if len(lt_demand) else 0.0
+        reorder_point = max(empirical_rop, expected_lt_demand)
+        safety_stock = max(reorder_point - expected_lt_demand, 0.0)
+        return reorder_point, safety_stock, expected_lt_demand
+
+    demand_std = float(np.std(sales, ddof=1)) if len(sales) > 1 else 0.0
+    z_service = NormalDist().inv_cdf(service_level)
+    safety_stock = max(z_service * demand_std * math.sqrt(lead_time), 0.0)
+    return max(expected_lt_demand + safety_stock, 0.0), safety_stock, expected_lt_demand
 
 
-def evaluate_forecast(actual, predicted):
+def evaluate_forecast(actual, predicted, block_size=7):
     actual = np.asarray(actual, dtype=float)
     predicted = np.asarray(predicted, dtype=float)
     if actual.size == 0:
@@ -580,7 +598,7 @@ def evaluate_forecast(actual, predicted):
     return {
         "MAE": float(np.abs(actual - predicted).mean()),
         "WAPE (%)": wape,
-        "SPEC": spec_score(actual, predicted),
+        "SPEC": spec_score_rolling(actual, predicted, block_size=block_size),
     }
 
 
@@ -902,7 +920,7 @@ try:
         validation_length = len(validation_predictions["TSB"])
         validation_actual = sales[-validation_length:] if validation_length else np.asarray([])
         for model_name, predictions in validation_predictions.items():
-            metrics = evaluate_forecast(validation_actual, predictions)
+            metrics = evaluate_forecast(validation_actual, predictions, block_size=forecast_horizon)
             evaluation_rows.append({
                 "ID Produk": product_id,
                 "Model": model_name,
@@ -916,12 +934,17 @@ try:
         inventory_row = inventory_table[inventory_table["ID Produk"] == str(product_id)]
         stock_available = int(inventory_row["Stok tersedia"].iloc[0]) if len(inventory_row) else 0
         lead_time = int(inventory_row["Lead time (periode)"].iloc[0]) if len(inventory_row) else 1
-        reorder_point, safety_stock = calculate_reorder_point(
+        _, safety_stock, expected_lt_demand = calculate_reorder_point(
             sales,
             lead_time,
             service_level,
             future_predictions[best_model],
         )
+        permintaan_lead_time = int(math.ceil(max(expected_lt_demand, 0.0)))
+        stok_safety_int = int(math.ceil(max(safety_stock, 0.0)))
+        reorder_point_int = permintaan_lead_time + stok_safety_int
+        jumlah_pesan_int = max(reorder_point_int - stock_available, 0)
+
         chart_data[product_id] = {
             "dates": dates,
             "sales": sales,
@@ -931,7 +954,7 @@ try:
             "future_dates": future_dates,
             "future_predictions": future_predictions,
             "best_model": best_model,
-            "reorder_point": reorder_point,
+            "reorder_point": reorder_point_int,
         }
         for model_name, parameters in tuning_details.items():
             tuning_rows.append({
@@ -950,11 +973,11 @@ try:
             "ID Produk": product_id,
             "Ramalan t+1": round(next_forecast, 2),
             "Model Terbaik": best_model,
-            "Rekomendasi Stok": int(math.ceil(max(next_forecast, 0.0))),
-            "Stok Safety": int(math.ceil(safety_stock)),
-            "Reorder Point": int(math.ceil(reorder_point)),
-            "Butuh Pesan": "Ya" if int(stock_available) < int(math.ceil(reorder_point)) else "Tidak",
-            "Jumlah Pesan": int(math.ceil(max(reorder_point - stock_available, 0.0))),
+            "Rekomendasi Stok": permintaan_lead_time,
+            "Stok Safety": stok_safety_int,
+            "Reorder Point": reorder_point_int,
+            "Butuh Pesan": "Ya" if stock_available < reorder_point_int else "Tidak",
+            "Jumlah Pesan": jumlah_pesan_int,
             "Target Risiko Stockout": f"{1.0 - service_level:.1%}",
             "q SHOS": round(float(q_value[-1]), 3),
             "z SHOS": round(float(z_value[-1]), 3),
@@ -981,7 +1004,11 @@ try:
 
     st.subheader("Tabel Rekomendasi")
     show_df(display_table)
-    st.caption("Rekomendasi stok memadukan akumulasi ramalan sesuai lead time, stok tersedia, dan kuantil permintaan historis. Jumlah pesan dihitung dari reorder point dikurangi stok tersedia. Promo t+1 diambil dari tabel inventori.")
+    st.caption(
+        "Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
+        "(Reorder Point = Rekomendasi Stok + Stok Safety). Untuk SKU berpola intermiten, Ramalan t+1 = 0 tetap dapat memiliki "
+        "Reorder Point > 0 guna mengantisipasi lonjakan permintaan acak selama lead time. Jumlah pesan dihitung dari Reorder Point dikurangi stok tersedia."
+    )
     show_download(
         "Unduh tabel hasil (CSV)",
         data=result_table.to_csv(index=False).encode("utf-8-sig"),
@@ -991,7 +1018,12 @@ try:
 
     evaluation_matrix = pd.DataFrame(evaluation_rows)
     st.subheader("Matriks Evaluasi Model")
-    st.caption("Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model, bukan estimasi holdout out-of-sample. Periode validasi dihitung dari panjang data setiap SKU dan dapat berbeda antar SKU. Perbedaan SPEC antar kandidat perlu diperhatikan, bukan hanya pemenangnya. Data di bawah 30 periode ditandai indikatif dan LightGBM baru dilatih dari minimal 30 periode. SPEC menyesuaikan bobot TSB/SHOS berdasarkan hasil kalibrasi pada validasi, sementara Hurdle + SHOS memisahkan shos_q ke klasifier kejadian dan shos_z ke regresor ukuran permintaan.")
+    st.caption(
+        "Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model, bukan estimasi holdout out-of-sample. "
+        "Nilai SPEC dirata-ratakan per blok rolling sesuai horizon forecast agar adil lintas panjang deret waktu. "
+        "Data di bawah 30 periode ditandai indikatif dan LightGBM baru dilatih dari minimal 30 periode. "
+        "SPEC menyesuaikan bobot TSB/SHOS berdasarkan hasil kalibrasi pada validasi, sementara Hurdle + SHOS memisahkan shos_q ke klasifier kejadian dan shos_z ke regresor ukuran permintaan."
+    )
     show_df(evaluation_matrix)
     show_download(
         "Unduh matriks evaluasi (CSV)",
@@ -1059,13 +1091,22 @@ try:
                          xaxis_title="Tanggal", yaxis_title="Unit terjual",
                          legend={"orientation": "h", "groupclick": "togglegroup"})
     show_chart(figure)
-    st.caption("Grafik menampilkan aktual, validasi bertitik-titik, dan forecast model pemenang serta satu pembanding. Untuk horizon > 1, state SHOS dibekuk pada nilai terakhir saat proyeksi dan forecast LightGBM bersifat rekursif dan tidak andal sebagai estimasi keputusan. Akumulasi ramalan sesuai durasi lead time dipakai untuk menghitung Reorder Point. Deteksi fitur numerik tambahan otomatis dari file pengguna diaplikasikan pada semua model LightGBM dan Hurdle + SHOS.")
+    st.caption(
+        "Grafik menampilkan aktual, validasi bertitik-titik, dan forecast model pemenang serta satu pembanding. "
+        "Untuk horizon > 1, state SHOS dibekuk pada nilai terakhir saat proyeksi dan forecast LightGBM bersifat rekursif dan tidak andal sebagai estimasi keputusan. "
+        "Akumulasi ramalan sesuai durasi lead time dipakai untuk menghitung Reorder Point. Deteksi fitur numerik tambahan otomatis dari file pengguna diaplikasikan pada semua model LightGBM dan Hurdle + SHOS."
+    )
 
     with st.expander("Tentang metode"):
         st.markdown(
-            "**TSB/SHOS** memakai peluang permintaan q dan ukuran permintaan z. Perkiraan TSB/SHOS adalah q × z. Parameter dipilih pada jendela validasi menggunakan kalibrasi berbasis SPEC, dengan nilai SPEC lebih rendah sebagai indikator lebih baik.\\n\\n"
-            "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon; nilai lebih rendah lebih baik. Metrik pada validasi digunakan untuk memilih model dan belum merupakan estimasi holdout independen.\\n\\n"
-            "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, dan SHOS bila dipilih. **Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan. Saat proyeksi horizon > 1, state SHOS dibekuk pada nilai terakhir sehingga prediksi tidak melonjak. Sistem juga mendeteksi kolom numerik tambahan apa pun dari CSV/Excel (minimal 80% nilai valid) dan melatihnya sebagai fitur eksternal pada LightGBM serta kedua tahap Hurdle. Hasil pada satu seri pendek berisiko tinggi dan tidak boleh diperlakukan sebagai bukti kausal."
+            "**TSB/SHOS** memakai peluang permintaan q dan ukuran permintaan z. Perkiraan TSB/SHOS adalah q × z. "
+            "Parameter dipilih pada jendela validasi menggunakan kalibrasi berbasis SPEC pada rentang pemulusan eksponensial, dengan nilai SPEC lebih rendah sebagai indikator lebih baik.\n\n"
+            "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon secara rolling; nilai lebih rendah lebih baik. "
+            "Metrik pada validasi digunakan untuk memilih model dan belum merupakan estimasi holdout independen.\n\n"
+            "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, dan SHOS bila dipilih. "
+            "**Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan. "
+            "Saat proyeksi horizon > 1, state SHOS dibekuk pada nilai terakhir sehingga prediksi tidak melonjak. Sistem juga mendeteksi kolom numerik tambahan apa pun dari CSV/Excel (minimal 80% nilai valid) dan melatihnya sebagai fitur eksternal pada LightGBM serta kedua tahap Hurdle. "
+            "Hasil pada satu seri pendek berisiko tinggi dan tidak boleh diperlakukan sebagai bukti kausal."
         )
 except Exception as error:
     st.error("Pemrosesan model gagal. Periksa data dan parameter, lalu buka detail error hanya untuk debugging.")

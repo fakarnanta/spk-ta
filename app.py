@@ -1218,10 +1218,3 @@ try:
         "Akumulasi ramalan sesuai durasi lead time dipakai untuk menghitung Reorder Point. Deteksi fitur numerik tambahan otomatis dari file pengguna diaplikasikan pada semua model LightGBM dan Hurdle + SHOS."
     )
 
-    with st.expander("Tentang metode"):
-        st.markdown(
-        )
-except Exception as error:
-    st.error("Pemrosesan model gagal. Periksa data dan parameter, lalu buka detail error hanya untuk debugging.")
-    with st.expander("Detail error (debug)"):
-        st.exception(error)

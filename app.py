@@ -1,7 +1,7 @@
 import math
 from itertools import product
-from statistics import NormalDist
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -11,6 +11,11 @@ from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 
 from forecast_metrics import spec_score
+
+try:
+    from scipy.stats import wilcoxon as scipy_wilcoxon
+except ImportError:
+    scipy_wilcoxon = None
 
 st.set_page_config(page_title="Forecast Penjualan", page_icon="📈", layout="wide")
 
@@ -41,6 +46,120 @@ def show_chart(fig):
         return st.plotly_chart(fig, width="stretch")
     except TypeError:
         return st.plotly_chart(fig, use_container_width=True)
+
+
+def classify_demand_pattern(sales):
+    sales = np.asarray(sales, dtype=float)
+    total_periods = len(sales)
+    positive = sales[sales > 0]
+    n_pos = len(positive)
+    if total_periods == 0 or n_pos == 0:
+        return "Intermittent", float("inf"), 0.0
+    adi = float(total_periods / n_pos)
+    mean_pos = float(positive.mean())
+    if n_pos > 1 and mean_pos > 0:
+        std_pos = float(positive.std(ddof=1))
+        cv2 = float((std_pos / mean_pos) ** 2)
+    else:
+        cv2 = 0.0
+
+    if adi <= 1.32 and cv2 <= 0.49:
+        category = "Smooth"
+    elif adi <= 1.32 and cv2 > 0.49:
+        category = "Erratic"
+    elif adi > 1.32 and cv2 <= 0.49:
+        category = "Intermittent"
+    else:
+        category = "Lumpy"
+    return category, adi, cv2
+
+
+def _wilcoxon_pvalue(diff):
+    diff = np.asarray(diff, dtype=float)
+    non_zero = diff[np.abs(diff) > 1e-12]
+    n = len(non_zero)
+    if n == 0:
+        return 1.0
+    if scipy_wilcoxon is not None:
+        _, p_val = scipy_wilcoxon(diff, zero_method="wilcox", alternative="two-sided")
+        return float(p_val)
+    ranks = pd.Series(np.abs(non_zero)).rank(method="average").to_numpy()
+    w_plus = float(ranks[non_zero > 0].sum())
+    w_minus = float(ranks[non_zero < 0].sum())
+    w = min(w_plus, w_minus)
+    mean_w = n * (n + 1) / 4.0
+    var_w = n * (n + 1) * (2 * n + 1) / 24.0
+    if var_w <= 0:
+        return 1.0
+    z = (abs(w - mean_w) - 0.5) / math.sqrt(var_w)
+    return float(2.0 * (1.0 - NormalDist().cdf(max(z, 0.0))))
+
+
+def run_significance_tests(eval_df, sku_meta_df, segment_filter="Semua SKU", n_boot=1000):
+    pairs = [
+        ("LightGBM + SHOS", "LightGBM", "Dampak SHOS (Single-Stage)"),
+        ("Hurdle + SHOS", "Hurdle baseline", "Dampak SHOS (Two-Stage Hurdle)"),
+        ("Hurdle + SHOS", "LightGBM + SHOS", "Arsitektur Two-Stage vs Single-Stage (+SHOS)"),
+        ("Hurdle baseline", "LightGBM", "Arsitektur Two-Stage vs Single-Stage (Tanpa SHOS)"),
+        ("LightGBM + SHOS", "TSB", "ML Single-Stage (+SHOS) vs Statistik TSB"),
+        ("Hurdle + SHOS", "TSB", "ML Two-Stage (+SHOS) vs Statistik TSB"),
+        ("LightGBM + SHOS", "Croston-SBA", "ML Single-Stage (+SHOS) vs Croston-SBA"),
+        ("Hurdle + SHOS", "Croston-SBA", "ML Two-Stage (+SHOS) vs Croston-SBA"),
+        ("SHOS", "TSB", "Dampak Redaman Sparsity (SHOS vs TSB)"),
+    ]
+    if segment_filter == "Intermittent + Lumpy":
+        valid_skus = set(sku_meta_df.loc[sku_meta_df["Pola Permintaan"].isin(["Intermittent", "Lumpy"]), "ID Produk"])
+    elif segment_filter == "Smooth + Erratic":
+        valid_skus = set(sku_meta_df.loc[sku_meta_df["Pola Permintaan"].isin(["Smooth", "Erratic"]), "ID Produk"])
+    elif segment_filter != "Semua SKU":
+        valid_skus = set(sku_meta_df.loc[sku_meta_df["Pola Permintaan"] == segment_filter, "ID Produk"])
+    else:
+        valid_skus = set(sku_meta_df["ID Produk"])
+
+    sub_eval = eval_df[eval_df["ID Produk"].isin(valid_skus)].copy()
+    rng = np.random.default_rng(42)
+    rows = []
+
+    for metric in ["SPEC", "MAE", "WAPE (%)"]:
+        piv = sub_eval.pivot(index="ID Produk", columns="Model", values=metric)
+        for model_a, model_b, label in pairs:
+            if model_a not in piv.columns or model_b not in piv.columns:
+                continue
+            pair_df = piv[[model_a, model_b]].replace([np.inf, -np.inf], np.nan).dropna()
+            n_sku = len(pair_df)
+            if n_sku < 5:
+                continue
+            diff = (pair_df[model_a] - pair_df[model_b]).to_numpy(dtype=float)
+            mean_diff = float(np.mean(diff))
+            median_diff = float(np.median(diff))
+            win_rate = float(np.mean(diff < 0) * 100.0)
+
+            boot_idx = rng.integers(0, n_sku, size=(n_boot, n_sku))
+            boot_means = diff[boot_idx].mean(axis=1)
+            ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
+            p_val = _wilcoxon_pvalue(diff)
+
+            if p_val < 0.05 and mean_diff < 0:
+                kesimpulan = f"{model_a} unggul signifikan"
+            elif p_val < 0.05 and mean_diff > 0:
+                kesimpulan = f"{model_b} unggul signifikan"
+            else:
+                kesimpulan = "Tidak berbeda signifikan"
+
+            rows.append({
+                "Metrik": metric,
+                "Kontras": label,
+                "Model A": model_a,
+                "Model B": model_b,
+                "N SKU": n_sku,
+                "Selisih Rata-rata (A - B)": round(mean_diff, 4),
+                "95% Bootstrap CI": f"[{ci_low:.4f}, {ci_high:.4f}]",
+                "Selisih Median": round(median_diff, 4),
+                "Win Rate A (%)": round(win_rate, 1),
+                "p-value (Wilcoxon)": round(p_val, 4),
+                "Kesimpulan (alpha=0.05)": kesimpulan,
+            })
+    return pd.DataFrame(rows)
 
 
 def shos_states(values, alpha=0.2, beta=0.1, k=0.1):
@@ -95,7 +214,7 @@ def croston_sba_forecast(history, alpha=0.1):
     return max((1.0 - alpha / 2.0) * demand_size / max(interval, 1e-9), 0.0)
 
 
-CONFIG_VERSION = "2026-11-30-temporal-agg-rolling-spec"
+CONFIG_VERSION = "2026-11-30-7models-sb-wilcoxon"
 
 
 def spec_score_rolling(actual, predicted, block_size=7):
@@ -433,34 +552,30 @@ def fit_predict_series(sales, promotions, horizon=7, heavy=False, next_promo=0.0
     tsb_params = tune_smoothing_parameters(sales, split, use_shos=False, heavy=heavy, block_size=horizon)
     shos_params = tune_smoothing_parameters(sales, split, use_shos=True, heavy=heavy, block_size=horizon)
 
-    baseline_names = ["TSB", "SHOS", "Croston-SBA", "Naive", "Moving average (4)"]
-    full_predictions = {name: np.full(size, np.nan) for name in baseline_names}
+    stat_names = ["Croston-SBA", "TSB", "SHOS"]
+    full_predictions = {name: np.full(size, np.nan) for name in stat_names}
     q_tsb, z_tsb = shos_states(sales, tsb_params["alpha"], tsb_params["beta"], 0.0)
     q_shos, z_shos = shos_states(sales, shos_params["alpha"], shos_params["beta"], shos_params["k"])
     tsb_full_forecast = q_tsb * z_tsb
     shos_full_forecast = q_shos * z_shos
     for period in range(1, size):
+        full_predictions["Croston-SBA"][period] = croston_sba_forecast(sales[:period])
         full_predictions["TSB"][period] = tsb_full_forecast[period]
         full_predictions["SHOS"][period] = shos_full_forecast[period]
-        full_predictions["Croston-SBA"][period] = croston_sba_forecast(sales[:period])
-        full_predictions["Naive"][period] = sales[period - 1]
-        full_predictions["Moving average (4)"][period] = sales[max(0, period - 4):period].mean()
 
     candidate_specs = {}
     validation_predictions = {}
     future_predictions = {
+        "Croston-SBA": np.full(horizon, croston_sba_forecast(sales), dtype=float),
         "TSB": np.full(horizon, tsb_forecast(
             sales, tsb_params["alpha"], tsb_params["beta"], 0.0
         ), dtype=float),
         "SHOS": np.full(horizon, tsb_forecast(
             sales, shos_params["alpha"], shos_params["beta"], shos_params["k"]
         ), dtype=float),
-        "Croston-SBA": np.full(horizon, croston_sba_forecast(sales), dtype=float),
-        "Naive": np.full(horizon, sales[-1], dtype=float),
-        "Moving average (4)": np.full(horizon, sales[-min(4, size):].mean(), dtype=float),
     }
     tuning_details = {"TSB": tsb_params, "SHOS": shos_params}
-    for model_name in baseline_names:
+    for model_name in stat_names:
         validation_predictions[model_name] = full_predictions[model_name][split:]
         candidate_specs[model_name] = spec_score_rolling(
             validation_actual, validation_predictions[model_name], block_size=horizon
@@ -858,7 +973,7 @@ def sample_sales_data():
 
 st.caption("Perencanaan permintaan")
 st.title("Ramalkan penjualan. Siapkan stok.")
-st.write("Unggah riwayat penjualan untuk membandingkan model forecast dan kebutuhan stok periode berikutnya.")
+st.write("Unggah riwayat penjualan untuk membandingkan model forecast, klasifikasi pola permintaan, dan kebutuhan stok periode berikutnya.")
 upload_column, sample_column = st.columns([1.5, 1], gap="large")
 with upload_column:
     st.subheader("Mulai dari data Anda")
@@ -1006,6 +1121,7 @@ try:
             continue
         sales = product_frame["penjualan"].to_numpy(dtype=float)
         promotions = product_frame["promosi"].to_numpy(dtype=float)
+        demand_pattern, adi_val, cv2_val = classify_demand_pattern(sales)
         extra_cols = tuple(sales_frame.attrs.get("extra_feature_columns", []))
         extra_values = tuple(
             tuple(float(value) for value in product_frame[col].to_numpy(dtype=float))
@@ -1044,6 +1160,7 @@ try:
             metrics = evaluate_forecast(validation_actual, predictions, block_size=forecast_horizon)
             evaluation_rows.append({
                 "ID Produk": product_id,
+                "Pola Permintaan": demand_pattern,
                 "Model": model_name,
                 "MAE": metrics["MAE"],
                 "WAPE (%)": metrics["WAPE (%)"],
@@ -1076,10 +1193,14 @@ try:
             "future_predictions": future_predictions,
             "best_model": best_model,
             "reorder_point": reorder_point_int,
+            "demand_pattern": demand_pattern,
+            "adi": adi_val,
+            "cv2": cv2_val,
         }
         for model_name, parameters in tuning_details.items():
             tuning_rows.append({
                 "ID Produk": product_id,
+                "Pola Permintaan": demand_pattern,
                 "Model": model_name,
                 "Parameter terbaik": str(parameters),
             })
@@ -1092,6 +1213,9 @@ try:
         )
         results.append({
             "ID Produk": product_id,
+            "Pola Permintaan": demand_pattern,
+            "ADI": round(adi_val, 2) if np.isfinite(adi_val) else float("inf"),
+            "CV²": round(cv2_val, 2),
             "Ramalan t+1": round(next_forecast, 2),
             "Model Terbaik": best_model,
             "Rekomendasi Stok": permintaan_lead_time,
@@ -1111,8 +1235,28 @@ try:
         st.stop()
 
     result_table = pd.DataFrame(results)
-    only_reorder = st.toggle("Hanya tampilkan SKU yang perlu pesan", value=False)
-    display_table = result_table[result_table["Butuh Pesan"] == "Ya"] if only_reorder else result_table
+    pattern_counts = result_table["Pola Permintaan"].value_counts().to_dict()
+    pattern_summary_text = " | ".join(
+        f"{cat}: {pattern_counts.get(cat, 0)} SKU"
+        for cat in ["Intermittent", "Lumpy", "Smooth", "Erratic"]
+    )
+    st.info(f"**Klasifikasi Pola Permintaan (Syntetos–Boylan):** {pattern_summary_text}")
+
+    filter_col1, filter_col2 = st.columns([1, 1])
+    with filter_col1:
+        only_reorder = st.toggle("Hanya tampilkan SKU yang perlu pesan", value=False)
+    with filter_col2:
+        selected_pattern_filter = st.selectbox(
+            "Filter pola permintaan",
+            options=["Semua Pola", "Intermittent", "Lumpy", "Smooth", "Erratic"],
+            index=0,
+        )
+
+    display_table = result_table.copy()
+    if only_reorder:
+        display_table = display_table[display_table["Butuh Pesan"] == "Ya"]
+    if selected_pattern_filter != "Semua Pola":
+        display_table = display_table[display_table["Pola Permintaan"] == selected_pattern_filter]
 
     metric_columns = st.columns(4)
     metric_columns[0].metric("Total SKU dianalisis", len(result_table))
@@ -1126,9 +1270,9 @@ try:
     st.subheader("Tabel Rekomendasi")
     show_df(display_table)
     st.caption(
-        f"Periode aktif: {active_unit}. Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
-        "(Reorder Point = Rekomendasi Stok + Stok Safety). Untuk SKU berpola intermiten, Ramalan t+1 = 0 tetap dapat memiliki "
-        "Reorder Point > 0 guna mengantisipasi lonjakan permintaan acak selama lead time. Jumlah pesan dihitung dari Reorder Point dikurangi stok tersedia."
+        f"Periode aktif: {active_unit}. Klasifikasi pola dihitung dari ADI (ambang 1,32) dan CV² (ambang 0,49). "
+        "Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
+        "(Reorder Point = Rekomendasi Stok + Stok Safety). Jumlah pesan dihitung dari Reorder Point dikurangi stok tersedia."
     )
     show_download(
         "Unduh tabel hasil (CSV)",
@@ -1140,18 +1284,57 @@ try:
     evaluation_matrix = pd.DataFrame(evaluation_rows)
     st.subheader("Matriks Evaluasi Model")
     st.caption(
-        "Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model, bukan estimasi holdout out-of-sample. "
-        "Nilai SPEC dirata-ratakan per blok rolling sesuai horizon forecast agar adil lintas panjang deret waktu. "
-        "LightGBM baru dilatih dari minimal 30 periode. SPEC menyesuaikan bobot TSB/SHOS berdasarkan hasil kalibrasi pada validasi, "
-        "sementara Hurdle + SHOS memisahkan shos_q ke klasifier kejadian dan shos_z ke regresor ukuran permintaan."
+        "Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model (7 model inti: Croston-SBA, TSB, SHOS, LightGBM, LightGBM + SHOS, Hurdle baseline, dan Hurdle + SHOS). "
+        "Nilai SPEC dirata-ratakan per blok rolling sesuai horizon forecast agar adil lintas panjang deret waktu."
     )
-    show_df(evaluation_matrix)
+    eval_display = (
+        evaluation_matrix[evaluation_matrix["Pola Permintaan"] == selected_pattern_filter]
+        if selected_pattern_filter != "Semua Pola"
+        else evaluation_matrix
+    )
+    show_df(eval_display)
     show_download(
         "Unduh matriks evaluasi (CSV)",
         data=evaluation_matrix.to_csv(index=False).encode("utf-8-sig"),
         file_name="matriks_evaluasi.csv",
         mime="text/csv",
     )
+
+    st.subheader("Uji Signifikansi Statistik Lintas SKU")
+    if len(result_table) >= 5:
+        sig_segment = st.selectbox(
+            "Kelompok SKU untuk uji signifikansi berpasangan",
+            options=[
+                "Semua SKU",
+                "Intermittent + Lumpy",
+                "Smooth + Erratic",
+                "Intermittent",
+                "Lumpy",
+                "Smooth",
+                "Erratic",
+            ],
+            index=0,
+        )
+        sig_table = run_significance_tests(evaluation_matrix, result_table, segment_filter=sig_segment)
+        if sig_table.empty:
+            st.warning(f"Jumlah SKU pada segmen '{sig_segment}' kurang dari 5 sehingga uji Wilcoxon belum dapat dijalankan.")
+        else:
+            show_df(sig_table)
+            st.caption(
+                "Uji Wilcoxon signed-rank dua arah (taraf signifikansi α = 0,05) dan 95% Bootstrap Confidence Interval (1.000 ulangan) "
+                "atas selisih metrik berpasangan (Model A − Model B). Nilai selisih negatif menunjukkan Model A memiliki kesalahan/biaya lebih rendah daripada Model B."
+            )
+            show_download(
+                "Unduh hasil uji signifikansi (CSV)",
+                data=sig_table.to_csv(index=False).encode("utf-8-sig"),
+                file_name="uji_signifikansi_statistik.csv",
+                mime="text/csv",
+            )
+    else:
+        st.info(
+            f"Saat ini terdapat {len(result_table)} SKU valid. Unggah minimal 5 SKU dalam satu berkas untuk mengaktifkan "
+            "uji signifikansi berpasangan Wilcoxon signed-rank dan 95% Bootstrap CI lintas SKU."
+        )
 
     with st.expander("Parameter terbaik model"):
         show_df(pd.DataFrame(tuning_rows))
@@ -1166,18 +1349,17 @@ try:
         index=available_models.index(comparison_default),
         key=f"comparison_model_{selected_product}",
     )
-    st.subheader(f"Aktual vs Prediksi: {selected_product}")
+    adi_caption = f"{selected['adi']:.2f}" if np.isfinite(selected["adi"]) else "∞"
+    st.subheader(f"Aktual vs Prediksi: {selected_product} ({selected['demand_pattern']} | ADI={adi_caption}, CV²={selected['cv2']:.2f})")
     figure = go.Figure()
     figure.add_trace(go.Scatter(
         x=selected["dates"], y=selected["sales"], mode="lines+markers",
         name="Aktual", line={"color": "#284b63", "width": 2},
     ))
     model_colors = {
+        "Croston-SBA": "#3b6e8c",
         "TSB": "#237a61",
         "SHOS": "#7f9f45",
-        "Croston-SBA": "#3b6e8c",
-        "Naive": "#52616b",
-        "Moving average (4)": "#e29b5d",
         "LightGBM": "#d66b4b",
         "LightGBM + SHOS": "#9b6b9e",
         "Hurdle baseline": "#4e86a6",
@@ -1214,20 +1396,17 @@ try:
     show_chart(figure)
     st.caption(
         "Grafik menampilkan aktual, validasi bertitik-titik, dan forecast model pemenang serta satu pembanding. "
-        "Untuk horizon > 1, state SHOS dibekuk pada nilai terakhir saat proyeksi dan forecast LightGBM bersifat rekursif dan tidak andal sebagai estimasi keputusan. "
+        "Untuk horizon > 1, state SHOS dibekuk pada nilai terakhir saat proyeksi dan forecast LightGBM bersifat rekursif. "
         "Akumulasi ramalan sesuai durasi lead time dipakai untuk menghitung Reorder Point. Deteksi fitur numerik tambahan otomatis dari file pengguna diaplikasikan pada semua model LightGBM dan Hurdle + SHOS."
     )
 
     with st.expander("Tentang metode"):
         st.markdown(
-            "**TSB/SHOS** memakai peluang permintaan q dan ukuran permintaan z. Perkiraan TSB/SHOS adalah q × z. "
-            "Parameter dipilih pada jendela validasi menggunakan kalibrasi berbasis SPEC pada rentang pemulusan eksponensial, dengan nilai SPEC lebih rendah sebagai indikator lebih baik.\n\n"
-            "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon secara rolling; nilai lebih rendah lebih baik. "
-            "Metrik pada validasi digunakan untuk memilih model dan belum merupakan estimasi holdout independen.\n\n"
-            "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, dan SHOS bila dipilih. "
-            "**Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan. "
-            "Saat proyeksi horizon > 1, state SHOS dibekuk pada nilai terakhir sehingga prediksi tidak melonjak. Sistem juga mendeteksi kolom numerik tambahan apa pun dari CSV/Excel (minimal 80% nilai valid) dan melatihnya sebagai fitur eksternal pada LightGBM serta kedua tahap Hurdle. "
-            "Hasil pada satu seri pendek berisiko tinggi dan tidak boleh diperlakukan sebagai bukti kausal."
+            "**Klasifikasi Syntetos–Boylan** mengelompokkan setiap SKU berdasarkan rata-rata interval antarpermintaan ($\text{ADI}$) dan kuadrat koefisien variasi ukuran permintaan positif ($\text{CV}^2$) ke dalam *Smooth*, *Erratic*, *Intermittent*, dan *Lumpy*.\n\n"
+            "**Croston-SBA, TSB, dan SHOS** merupakan model statistik pemulusan terpisah antara peluang/interval permintaan dan ukuran permintaan positif. Parameter $(\alpha, \beta, k)$ dikalibrasi pada jendela validasi dengan meminimalkan skor SPEC.\n\n"
+            "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon secara rolling; nilai lebih rendah lebih baik.\n\n"
+            "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, variabel eksogen tambahan, dan SHOS bila dipilih. "
+            "**Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan."
         )
 except Exception as error:
     st.error("Pemrosesan model gagal. Periksa data dan parameter, lalu buka detail error hanya untuk debugging.")

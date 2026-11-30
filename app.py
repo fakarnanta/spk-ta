@@ -1217,4 +1217,18 @@ try:
         "Untuk horizon > 1, state SHOS dibekuk pada nilai terakhir saat proyeksi dan forecast LightGBM bersifat rekursif dan tidak andal sebagai estimasi keputusan. "
         "Akumulasi ramalan sesuai durasi lead time dipakai untuk menghitung Reorder Point. Deteksi fitur numerik tambahan otomatis dari file pengguna diaplikasikan pada semua model LightGBM dan Hurdle + SHOS."
     )
-
+    with st.expander("Tentang metode"):
+            st.markdown(
+                "**TSB/SHOS** memakai peluang permintaan q dan ukuran permintaan z. Perkiraan TSB/SHOS adalah q × z. "
+                "Parameter dipilih pada jendela validasi menggunakan kalibrasi berbasis SPEC pada rentang pemulusan eksponensial, dengan nilai SPEC lebih rendah sebagai indikator lebih baik.\n\n"
+                "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon secara rolling; nilai lebih rendah lebih baik. "
+                "Metrik pada validasi digunakan untuk memilih model dan belum merupakan estimasi holdout independen.\n\n"
+                "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, dan SHOS bila dipilih. "
+                "**Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan. "
+                "Saat proyeksi horizon > 1, state SHOS dibekuk pada nilai terakhir sehingga prediksi tidak melonjak. Sistem juga mendeteksi kolom numerik tambahan apa pun dari CSV/Excel (minimal 80% nilai valid) dan melatihnya sebagai fitur eksternal pada LightGBM serta kedua tahap Hurdle. "
+                "Hasil pada satu seri pendek berisiko tinggi dan tidak boleh diperlakukan sebagai bukti kausal."
+            )
+    except Exception as error:
+        st.error("Pemrosesan model gagal. Periksa data dan parameter, lalu buka detail error hanya untuk debugging.")
+        with st.expander("Detail error (debug)"):
+            st.exception(error)

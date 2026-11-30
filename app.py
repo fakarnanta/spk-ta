@@ -95,7 +95,7 @@ def croston_sba_forecast(history, alpha=0.1):
     return max((1.0 - alpha / 2.0) * demand_size / max(interval, 1e-9), 0.0)
 
 
-CONFIG_VERSION = "2026-11-29-rolling-spec-rop-fix"
+CONFIG_VERSION = "2026-11-30-temporal-agg-rolling-spec"
 
 
 def spec_score_rolling(actual, predicted, block_size=7):
@@ -623,7 +623,94 @@ def make_future_dates(date_values, horizon):
     return pd.date_range(start=dates[-1] + interval, periods=horizon, freq=interval)
 
 
+def detect_native_granularity(frame):
+    intervals = []
+    month_aligned = True
+    series_count = 0
+    for _, product_frame in frame.groupby("id_produk", sort=False):
+        dates = pd.DatetimeIndex(product_frame["tanggal"].sort_values().unique())
+        if len(dates) >= 2:
+            diffs = dates.to_series().diff().dropna().dt.days
+            intervals.extend(diffs.tolist())
+        if len(dates) >= 3:
+            series_count += 1
+            if not (dates.is_month_start.all() or dates.is_month_end.all()):
+                month_aligned = False
+    median_days = float(np.median(intervals)) if intervals else 1.0
+    if (series_count > 0 and month_aligned) or median_days >= 27:
+        return "Bulanan", 28
+    if median_days >= 13:
+        return "14 Hari", 14
+    if median_days >= 6:
+        return "7 Hari (Mingguan)", 7
+    return "Harian", 1
+
+
+def aggregate_sales_frame(frame, agg_mode):
+    if agg_mode == "Sesuai data asli":
+        return frame, 0
+
+    extra_cols = list(frame.attrs.get("extra_feature_columns", []))
+    pieces = []
+    dropped_partial = 0
+
+    for product_id, product_frame in frame.groupby("id_produk", sort=False):
+        pf = product_frame.sort_values("tanggal", kind="stable").reset_index(drop=True)
+        if pf.empty:
+            continue
+
+        if agg_mode in ("7 hari (Mingguan)", "14 hari (Biweekly)"):
+            step = 7 if agg_mode == "7 hari (Mingguan)" else 14
+            max_date = pf["tanggal"].max()
+            days_from_end = (max_date - pf["tanggal"]).dt.days
+            bucket_idx = days_from_end // step
+            counts = bucket_idx.map(bucket_idx.value_counts())
+            valid_mask = counts >= step
+            dropped_partial += int((~valid_mask).sum())
+            pf = pf[valid_mask].copy()
+            if pf.empty:
+                continue
+            pf["_bucket"] = (max_date - pf["tanggal"]).dt.days // step
+            pf["_bucket_date"] = max_date - pd.to_timedelta(pf["_bucket"] * step + (step - 1), unit="D")
+            group_col = "_bucket_date"
+        else:
+            pf["_bucket_date"] = pf["tanggal"].dt.to_period("M").dt.to_timestamp()
+            month_counts = pf["_bucket_date"].map(pf["_bucket_date"].value_counts())
+            if (month_counts >= 20).any():
+                valid_mask = month_counts >= 15
+                dropped_partial += int((~valid_mask).sum())
+                pf = pf[valid_mask].copy()
+            if pf.empty:
+                continue
+            group_col = "_bucket_date"
+
+        agg_dict = {"penjualan": "sum", "promosi": "mean"}
+        if "stok" in pf.columns:
+            agg_dict["stok"] = "last"
+        if "lead_time" in pf.columns:
+            agg_dict["lead_time"] = "last"
+        for col in extra_cols:
+            if col in pf.columns:
+                agg_dict[col] = "mean"
+
+        grouped = (
+            pf.groupby(group_col, as_index=False, sort=True)
+            .agg(agg_dict)
+            .rename(columns={group_col: "tanggal"})
+        )
+        grouped["id_produk"] = product_id
+        pieces.append(grouped)
+
+    if not pieces:
+        out = frame.iloc[0:0].copy()
+    else:
+        out = pd.concat(pieces, ignore_index=True)
+    out.attrs["extra_feature_columns"] = extra_cols
+    return out, dropped_partial
+
+
 def fill_missing_dates(frame):
+    extra_cols = list(frame.attrs.get("extra_feature_columns", []))
     pieces = []
     filled_count = 0
     fallback_skus = []
@@ -665,14 +752,17 @@ def fill_missing_dates(frame):
         filled_count += missing_count
         indexed["promosi"] = pd.to_numeric(indexed["promosi"], errors="coerce").fillna(0.0)
         indexed["id_produk"] = product_id
-        if "extra_feature_columns" in product_frame.attrs:
-            for col in product_frame.attrs["extra_feature_columns"]:
+        for col in extra_cols:
+            if col in indexed.columns:
                 indexed[col] = pd.to_numeric(indexed[col], errors="coerce").ffill().fillna(0.0)
         pieces.append(indexed.reset_index().rename(columns={"index": "tanggal"}))
 
     if not pieces:
-        return frame, 0, []
-    return pd.concat(pieces, ignore_index=True), filled_count, fallback_skus
+        out = frame
+    else:
+        out = pd.concat(pieces, ignore_index=True)
+    out.attrs["extra_feature_columns"] = extra_cols
+    return out, filled_count, fallback_skus
 
 
 def normalize_columns(frame):
@@ -811,7 +901,27 @@ try:
             "Promosi": "promosi",
             "ID Produk": "id_produk",
         })
+        sales_frame.attrs["extra_feature_columns"] = []
         st.info("Sedang memakai data contoh. Unggah file Anda untuk menggantinya.")
+
+    native_label, min_agg_days = detect_native_granularity(sales_frame)
+    allowed_agg_options = ["Sesuai data asli"]
+    if min_agg_days < 7:
+        allowed_agg_options.append("7 hari (Mingguan)")
+    if min_agg_days < 14:
+        allowed_agg_options.append("14 hari (Biweekly)")
+    if min_agg_days < 28:
+        allowed_agg_options.append("Bulanan")
+
+    st.sidebar.caption(f"Frekuensi data terdeteksi: **{native_label}**")
+    agg_mode = st.sidebar.selectbox(
+        "Agregasi periode data",
+        options=allowed_agg_options,
+        index=0,
+        help="Menggabungkan penjualan harian ke blok mingguan, 14 hari, atau bulanan. Jika input sudah bulanan, opsi otomatis dikunci ke data asli.",
+    )
+    if len(allowed_agg_options) == 1:
+        st.sidebar.caption("Input sudah teragregasi bulanan; frekuensi asli dipertahankan.")
 
     fill_missing_dates_option = st.sidebar.checkbox(
         "Isi tanggal kosong dengan penjualan 0",
@@ -824,6 +934,17 @@ try:
             st.warning("Tanggal SKU berikut gagal dilengkapi karena interval tidak konsisten; data asli dipakai: " + ", ".join(fallback_skus))
         if filled_count:
             st.warning(f"Ada {filled_count} periode tanggal kosong yang diisi dengan penjualan 0.")
+
+    if agg_mode != "Sesuai data asli":
+        sales_frame, dropped_partial = aggregate_sales_frame(sales_frame, agg_mode)
+        st.info(
+            f"Data diagregasi menjadi **{agg_mode}** (`penjualan` dijumlahkan, fitur eksogen dirata-ratakan). "
+            "Satuan horizon dan lead time mengikuti periode hasil agregasi."
+        )
+        if dropped_partial > 0:
+            st.caption(f"{dropped_partial} observasi batas awal yang tidak membentuk satu blok penuh dilewati agar panjang periode seragam.")
+
+    active_unit = native_label.lower() if agg_mode == "Sesuai data asli" else agg_mode.lower()
 
     with st.expander("Pratinjau data", expanded=False):
         show_df(sales_frame.head(12))
@@ -862,7 +983,7 @@ try:
             "Lead time (periode)": st.column_config.NumberColumn(
                 min_value=1,
                 step=1,
-                help="Gunakan satuan periode data: hari, minggu, atau bulan sesuai tanggal CSV.",
+                help=f"Satuan mengikuti periode aktif saat ini ({active_unit}).",
             ),
             "Promo t+1": st.column_config.NumberColumn(min_value=0.0, max_value=1.0, step=0.1),
         },
@@ -879,13 +1000,13 @@ try:
         product_frame = product_frame.sort_values("tanggal", kind="stable")
         if len(product_frame) < 30:
             st.warning(
-                f"SKU {product_id} memiliki {len(product_frame)} periode dan dilewati. "
-                "Minimal 30 periode diperlukan untuk validasi dan data uji yang cukup stabil. Seri ini ditandai indikatif dan tidak layak menjadi dasar keputusan."
+                f"SKU {product_id} memiliki {len(product_frame)} periode ({active_unit}) setelah pemrosesan dan dilewati. "
+                "Minimal 30 periode diperlukan untuk validasi dan pelatihan model yang stabil; pilih agregasi yang lebih rapat atau gunakan rentang historis lebih panjang."
             )
             continue
         sales = product_frame["penjualan"].to_numpy(dtype=float)
         promotions = product_frame["promosi"].to_numpy(dtype=float)
-        extra_cols = tuple(product_frame.attrs.get("extra_feature_columns", []))
+        extra_cols = tuple(sales_frame.attrs.get("extra_feature_columns", []))
         extra_values = tuple(
             tuple(float(value) for value in product_frame[col].to_numpy(dtype=float))
             for col in extra_cols
@@ -986,7 +1107,7 @@ try:
 
     progress.empty()
     if not results:
-        st.error("Tidak ada SKU dengan minimal 30 periode yang dapat diproses. Periksa data atau isi tanggal kosong.")
+        st.error("Tidak ada SKU dengan minimal 30 periode yang dapat diproses. Pilih agregasi lebih rapat atau gunakan rentang tanggal lebih panjang.")
         st.stop()
 
     result_table = pd.DataFrame(results)
@@ -1005,7 +1126,7 @@ try:
     st.subheader("Tabel Rekomendasi")
     show_df(display_table)
     st.caption(
-        "Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
+        f"Periode aktif: {active_unit}. Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
         "(Reorder Point = Rekomendasi Stok + Stok Safety). Untuk SKU berpola intermiten, Ramalan t+1 = 0 tetap dapat memiliki "
         "Reorder Point > 0 guna mengantisipasi lonjakan permintaan acak selama lead time. Jumlah pesan dihitung dari Reorder Point dikurangi stok tersedia."
     )
@@ -1021,8 +1142,8 @@ try:
     st.caption(
         "Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model, bukan estimasi holdout out-of-sample. "
         "Nilai SPEC dirata-ratakan per blok rolling sesuai horizon forecast agar adil lintas panjang deret waktu. "
-        "Data di bawah 30 periode ditandai indikatif dan LightGBM baru dilatih dari minimal 30 periode. "
-        "SPEC menyesuaikan bobot TSB/SHOS berdasarkan hasil kalibrasi pada validasi, sementara Hurdle + SHOS memisahkan shos_q ke klasifier kejadian dan shos_z ke regresor ukuran permintaan."
+        "LightGBM baru dilatih dari minimal 30 periode. SPEC menyesuaikan bobot TSB/SHOS berdasarkan hasil kalibrasi pada validasi, "
+        "sementara Hurdle + SHOS memisahkan shos_q ke klasifier kejadian dan shos_z ke regresor ukuran permintaan."
     )
     show_df(evaluation_matrix)
     show_download(
@@ -1099,14 +1220,6 @@ try:
 
     with st.expander("Tentang metode"):
         st.markdown(
-            "**TSB/SHOS** memakai peluang permintaan q dan ukuran permintaan z. Perkiraan TSB/SHOS adalah q × z. "
-            "Parameter dipilih pada jendela validasi menggunakan kalibrasi berbasis SPEC pada rentang pemulusan eksponensial, dengan nilai SPEC lebih rendah sebagai indikator lebih baik.\n\n"
-            "**SPEC** mengukur kehilangan penjualan dan biaya simpan lintas horizon secara rolling; nilai lebih rendah lebih baik. "
-            "Metrik pada validasi digunakan untuk memilih model dan belum merupakan estimasi holdout independen.\n\n"
-            "**LightGBM** dilatih per SKU dengan fitur lag 1–3, riwayat, rasio nol, promosi, dan SHOS bila dipilih. "
-            "**Hurdle** melatih kemungkinan permintaan positif dan ukuran permintaan secara terpisah. Pada **Hurdle + SHOS**, fitur `shos_q` khusus masuk ke klasifier kejadian dan `shos_z` khusus masuk ke regresor ukuran permintaan. "
-            "Saat proyeksi horizon > 1, state SHOS dibekuk pada nilai terakhir sehingga prediksi tidak melonjak. Sistem juga mendeteksi kolom numerik tambahan apa pun dari CSV/Excel (minimal 80% nilai valid) dan melatihnya sebagai fitur eksternal pada LightGBM serta kedua tahap Hurdle. "
-            "Hasil pada satu seri pendek berisiko tinggi dan tidak boleh diperlakukan sebagai bukti kausal."
         )
 except Exception as error:
     st.error("Pemrosesan model gagal. Periksa data dan parameter, lalu buka detail error hanya untuk debugging.")

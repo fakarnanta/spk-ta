@@ -971,7 +971,6 @@ def sample_sales_data():
     return pd.concat(rows, ignore_index=True)
 
 
-st.caption("Perencanaan permintaan")
 st.title("Ramalkan penjualan. Siapkan stok.")
 st.write("Unggah riwayat penjualan untuk membandingkan model forecast, klasifikasi pola permintaan, dan kebutuhan stok periode berikutnya.")
 upload_column, sample_column = st.columns([1.5, 1], gap="large")

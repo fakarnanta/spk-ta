@@ -1018,30 +1018,47 @@ try:
         sales_frame.attrs["extra_feature_columns"] = []
         st.info("Sedang memakai data contoh. Unggah file Anda untuk menggantinya.")
 
-    native_label, min_agg_days = detect_native_granularity(sales_frame)
-    allowed_agg_options = ["Sesuai data asli"]
-    if min_agg_days < 7:
-        allowed_agg_options.append("7 hari (Mingguan)")
-    if min_agg_days < 14:
-        allowed_agg_options.append("14 hari (Biweekly)")
-    if min_agg_days < 28:
-        allowed_agg_options.append("Bulanan")
-
-    st.sidebar.caption(f"Frekuensi data terdeteksi: **{native_label}**")
-    agg_mode = st.sidebar.selectbox(
-        "Agregasi periode data",
-        options=allowed_agg_options,
+    native_label, _ = detect_native_granularity(sales_frame)
+    period_mode = st.sidebar.selectbox(
+        "Periode data",
+        options=[
+            "Sesuai data asli",
+            "7 hari (Mingguan)",
+            "14 hari (Dua Mingguan)",
+            "Bulanan",
+        ],
         index=0,
-        help="Menggabungkan penjualan harian ke blok mingguan, 14 hari, atau bulanan. Jika input sudah bulanan, opsi otomatis dikunci ke data asli.",
+        help="Pilih satuan periode yang digunakan untuk mengolah riwayat penjualan.",
     )
-    if len(allowed_agg_options) == 1:
-        st.sidebar.caption("Input sudah teragregasi bulanan; frekuensi asli dipertahankan.")
+    aggregation_mode = {
+        "14 hari (Dua Mingguan)": "14 hari (Biweekly)",
+    }.get(period_mode, period_mode)
+    forecast_horizon = st.sidebar.slider(
+        "Horizon prediksi",
+        min_value=1,
+        max_value=14,
+        value=1,
+        step=1,
+    )
+    with st.sidebar.expander("Pengaturan Lanjutan"):
+        fill_missing_dates_option = st.checkbox(
+            "Isi tanggal kosong dengan penjualan 0",
+            value=True,
+            help="Mendeteksi interval tanggal dan mengisi periode yang hilang agar pola intermiten tetap terlihat.",
+        )
+        heavy_tuning = st.toggle(
+            "Pencarian parameter lengkap (Grid Search)",
+            value=False,
+            help="Kalibrasi lebih detail untuk SHOS dan Hurdle. Waktu pencarian lebih lama.",
+        )
+        service_level = st.slider(
+            "Target tingkat layanan",
+            min_value=0.80,
+            max_value=0.99,
+            value=0.95,
+            step=0.01,
+        )
 
-    fill_missing_dates_option = st.sidebar.checkbox(
-        "Isi tanggal kosong dengan penjualan 0",
-        value=True,
-        help="Mendeteksi interval tanggal dan mengisi periode yang hilang agar pola intermiten tetap terlihat.",
-    )
     if fill_missing_dates_option:
         sales_frame, filled_count, fallback_skus = fill_missing_dates(sales_frame)
         if fallback_skus:
@@ -1049,59 +1066,46 @@ try:
         if filled_count:
             st.warning(f"Ada {filled_count} periode tanggal kosong yang diisi dengan penjualan 0.")
 
-    if agg_mode != "Sesuai data asli":
-        sales_frame, dropped_partial = aggregate_sales_frame(sales_frame, agg_mode)
+    if aggregation_mode != "Sesuai data asli":
+        sales_frame, dropped_partial = aggregate_sales_frame(sales_frame, aggregation_mode)
         st.info(
-            f"Data diagregasi menjadi **{agg_mode}** (`penjualan` dijumlahkan, fitur eksogen dirata-ratakan). "
+            f"Data diagregasi menjadi **{period_mode}** (`penjualan` dijumlahkan, fitur eksogen dirata-ratakan). "
             "Satuan horizon dan lead time mengikuti periode hasil agregasi."
         )
         if dropped_partial > 0:
             st.caption(f"{dropped_partial} observasi batas awal yang tidak membentuk satu blok penuh dilewati agar panjang periode seragam.")
 
-    active_unit = native_label.lower() if agg_mode == "Sesuai data asli" else agg_mode.lower()
+    active_unit = native_label.lower() if aggregation_mode == "Sesuai data asli" else period_mode.lower()
 
     with st.expander("Pratinjau data", expanded=False):
         show_df(sales_frame.head(12))
-    forecast_horizon = st.sidebar.select_slider(
-        "Forecast berapa periode ke depan?",
-        options=[1, 3, 7],
-        value=7,
-    )
-    heavy_tuning = st.sidebar.toggle(
-        "Pencarian parameter lengkap (Grid Search)",
-        value=False,
-        help="Kalibrasi lebih detail untuk SHOS dan Hurdle. Waktu pencarian lebih lama.",
-    )
-    service_level = st.sidebar.slider("Target tingkat layanan", min_value=0.80, max_value=0.99, value=0.95, step=0.01)
     if heavy_tuning and len(sales_frame["id_produk"].dropna().unique()) > 12:
         st.warning("Pencarian parameter lengkap pada lebih dari 12 SKU dapat membutuhkan waktu lama. Pertimbangkan menjalankan subset terlebih dahulu.")
     inventory_products = []
     for product_id in sorted(sales_frame["id_produk"].dropna().astype(str).unique().tolist(), key=str):
         product_rows = sales_frame[sales_frame["id_produk"].astype(str) == product_id]
-        stock_value = product_rows["stok"].dropna().iloc[-1] if "stok" in sales_frame.columns and product_rows["stok"].notna().any() else 0
         lead_value = product_rows["lead_time"].dropna().iloc[-1] if "lead_time" in sales_frame.columns and product_rows["lead_time"].notna().any() else 1
         inventory_products.append({
             "ID Produk": product_id,
-            "Stok tersedia": max(int(stock_value), 0),
             "Lead time (periode)": max(int(lead_value), 1),
             "Promo t+1": 0.0,
         })
-    inventory_table = st.data_editor(
-        pd.DataFrame(inventory_products),
-        hide_index=True,
-        num_rows="fixed",
-        key="inventory_per_sku",
-        column_config={
-            "ID Produk": st.column_config.TextColumn(disabled=True),
-            "Stok tersedia": st.column_config.NumberColumn(min_value=0, step=1),
-            "Lead time (periode)": st.column_config.NumberColumn(
-                min_value=1,
-                step=1,
-                help=f"Satuan mengikuti periode aktif saat ini ({active_unit}).",
-            ),
-            "Promo t+1": st.column_config.NumberColumn(min_value=0.0, max_value=1.0, step=0.1),
-        },
-    )
+    with st.expander("Input lead time dan promosi per produk", expanded=False):
+        inventory_table = st.data_editor(
+            pd.DataFrame(inventory_products),
+            hide_index=True,
+            num_rows="fixed",
+            key="inventory_per_sku",
+            column_config={
+                "ID Produk": st.column_config.TextColumn(disabled=True),
+                "Lead time (periode)": st.column_config.NumberColumn(
+                    min_value=1,
+                    step=1,
+                    help=f"Satuan mengikuti periode aktif saat ini ({active_unit}).",
+                ),
+                "Promo t+1": st.column_config.NumberColumn(min_value=0.0, max_value=1.0, step=0.1),
+            },
+        )
 
     results = []
     evaluation_rows = []
@@ -1169,7 +1173,7 @@ try:
         future_dates = make_future_dates(dates, forecast_horizon)
         next_forecast = float(future_predictions[best_model][0])
         inventory_row = inventory_table[inventory_table["ID Produk"] == str(product_id)]
-        stock_available = int(inventory_row["Stok tersedia"].iloc[0]) if len(inventory_row) else 0
+        stock_available = 0
         lead_time = int(inventory_row["Lead time (periode)"].iloc[0]) if len(inventory_row) else 1
         _, safety_stock, expected_lt_demand = calculate_reorder_point(
             sales,
@@ -1234,47 +1238,139 @@ try:
         st.stop()
 
     result_table = pd.DataFrame(results)
-    pattern_counts = result_table["Pola Permintaan"].value_counts().to_dict()
-    pattern_summary_text = " | ".join(
-        f"{cat}: {pattern_counts.get(cat, 0)} SKU"
-        for cat in ["Intermittent", "Lumpy", "Smooth", "Erratic"]
+    recommendation_widget_key = (
+        "recommendation_table_"
+        + str(int(pd.util.hash_pandas_object(result_table["ID Produk"], index=False).sum()))
     )
-    st.info(f"**Klasifikasi Pola Permintaan (Syntetos–Boylan):** {pattern_summary_text}")
+    stock_values = [0] * len(result_table)
+    editor_state = st.session_state.get(recommendation_widget_key)
+    edited_rows = editor_state["edited_rows"] if editor_state is not None else {}
+    for row_index, changes in edited_rows.items():
+        if "Stok Gudang" in changes:
+            stock_values[int(row_index)] = max(int(changes["Stok Gudang"] or 0), 0)
 
-    filter_col1, filter_col2 = st.columns([1, 1])
-    with filter_col1:
-        only_reorder = st.toggle("Hanya tampilkan SKU yang perlu pesan", value=False)
-    with filter_col2:
-        selected_pattern_filter = st.selectbox(
-            "Filter pola permintaan",
-            options=["Semua Pola", "Intermittent", "Lumpy", "Smooth", "Erratic"],
-            index=0,
-        )
-
-    display_table = result_table.copy()
-    if only_reorder:
-        display_table = display_table[display_table["Butuh Pesan"] == "Ya"]
-    if selected_pattern_filter != "Semua Pola":
-        display_table = display_table[display_table["Pola Permintaan"] == selected_pattern_filter]
+    reorder_points = result_table["Reorder Point"].to_numpy(dtype=int)
+    suggested_orders = np.maximum(reorder_points - np.asarray(stock_values, dtype=int), 0)
+    recommendation_table = pd.DataFrame({
+        "ID Produk": result_table["ID Produk"],
+        "Pola": result_table["Pola Permintaan"],
+        "Model Terpilih": result_table["Model Terbaik"],
+        "Prediksi Terjual": result_table["Rekomendasi Stok"].astype(int),
+        "Stok Pengaman (SS)": result_table["Stok Safety"].astype(int),
+        "Batas Minimum (ROP)": reorder_points,
+        "Stok Gudang": stock_values,
+        "Saran Order": suggested_orders,
+        "Status": np.where(suggested_orders > 0, "Perlu Pesan", "Stok Aman"),
+    })
 
     metric_columns = st.columns(4)
     metric_columns[0].metric("Total SKU dianalisis", len(result_table))
-    reorder_count = int((result_table["Butuh Pesan"] == "Ya").sum())
-    metric_columns[1].metric("SKU perlu reorder", reorder_count)
+    metric_columns[1].metric("SKU perlu reorder", int(np.count_nonzero(suggested_orders)))
     dominant_model = result_table["Model Terbaik"].mode().iloc[0] if len(result_table) else "-"
-    total_reorder_units = int(display_table["Jumlah Pesan"].sum())
-    metric_columns[2].metric("Total unit reorder", total_reorder_units)
+    metric_columns[2].metric("Total unit reorder", int(suggested_orders.sum()))
     metric_columns[3].metric("Model paling dominan", dominant_model)
 
     st.subheader("Tabel Rekomendasi")
-    show_df(display_table)
-    st.caption(
-        f"Periode aktif: {active_unit}. Klasifikasi pola dihitung dari ADI (ambang 1,32) dan CV² (ambang 0,49). "
-        "Rekomendasi stok memadukan akumulasi ramalan selama lead time dan stok safety berbasis kuantil empiris permintaan historis "
-        "(Reorder Point = Rekomendasi Stok + Stok Safety). Jumlah pesan dihitung dari Reorder Point dikurangi stok tersedia."
+    st.info(
+        "Cara membaca: Sistem menjumlahkan **Prediksi Terjual** + **Stok Pengaman (SS)** menjadi "
+        "**Batas Minimum (ROP)**. Masukkan jumlah **Stok Gudang** saat ini untuk melihat **Saran Order** "
+        "yang perlu dipesan."
     )
+    edited_recommendations = st.data_editor(
+        recommendation_table,
+        hide_index=True,
+        num_rows="fixed",
+        key=recommendation_widget_key,
+        alt="Rekomendasi stok per produk dengan kolom stok gudang yang dapat diedit",
+        disabled=[
+            "ID Produk",
+            "Pola",
+            "Model Terpilih",
+            "Prediksi Terjual",
+            "Stok Pengaman (SS)",
+            "Batas Minimum (ROP)",
+            "Saran Order",
+            "Status",
+        ],
+        column_config={
+            "ID Produk": st.column_config.TextColumn(
+                "ID Produk",
+                help="Identitas produk atau SKU.",
+                disabled=True,
+                pinned=True,
+            ),
+            "Pola": st.column_config.TextColumn(
+                "Pola",
+                help="Klasifikasi pola permintaan produk.",
+                disabled=True,
+            ),
+            "Model Terpilih": st.column_config.TextColumn(
+                "Model Terpilih",
+                help="Model dengan nilai SPEC terbaik pada periode validasi.",
+                disabled=True,
+            ),
+            "Prediksi Terjual": st.column_config.NumberColumn(
+                "Prediksi Terjual",
+                help="Perkiraan jumlah unit yang akan terjual pada periode berikutnya (t+1 / selama lead time).",
+                format="%d unit",
+                disabled=True,
+            ),
+            "Stok Pengaman (SS)": st.column_config.NumberColumn(
+                "Stok Pengaman (SS)",
+                help="Cadangan stok ekstra untuk mencegah kehabisan barang saat permintaan melonjak.",
+                format="%d unit",
+                disabled=True,
+            ),
+            "Batas Minimum (ROP)": st.column_config.NumberColumn(
+                "Batas Minimum (ROP)",
+                help="Titik batas minimum stok di gudang. Segera pesan ulang jika stok di bawah angka ini.",
+                format="%d unit",
+                disabled=True,
+            ),
+            "Stok Gudang": st.column_config.NumberColumn(
+                "Stok Gudang",
+                help="Masukkan jumlah stok fisik yang tersedia saat ini di gudang.",
+                min_value=0,
+                step=1,
+                format="%d unit",
+            ),
+            "Saran Order": st.column_config.NumberColumn(
+                "Saran Order",
+                help="Jumlah unit yang perlu dipesan: batas minimum dikurangi stok gudang, paling sedikit nol.",
+                format="%d unit",
+                disabled=True,
+            ),
+            "Status": st.column_config.TextColumn(
+                "Status",
+                help="Perlu Pesan jika Saran Order lebih dari nol; selain itu Stok Aman.",
+                disabled=True,
+            ),
+        },
+    )
+    current_stock = pd.to_numeric(
+        edited_recommendations["Stok Gudang"], errors="coerce"
+    ).fillna(0).clip(lower=0).astype(int)
+    current_orders = np.maximum(reorder_points - current_stock.to_numpy(), 0)
+    result_table["Butuh Pesan"] = np.where(current_orders > 0, "Ya", "Tidak")
+    result_table["Jumlah Pesan"] = current_orders.astype(int)
+    recommendation_table["Stok Gudang"] = current_stock.to_numpy()
+    recommendation_table["Saran Order"] = current_orders
+    recommendation_table["Status"] = np.where(current_orders > 0, "Perlu Pesan", "Stok Aman")
+
+    with st.expander("Lihat Detail Teknis Statistik & Status SHOS"):
+        technical_columns = [
+            "ID Produk",
+            "ADI",
+            "CV²",
+            "Ramalan t+1",
+            "Target Risiko Stockout",
+            "q SHOS",
+            "z SHOS",
+        ]
+        show_df(result_table[technical_columns])
+
     show_download(
-        "Unduh tabel hasil (CSV)",
+        "Unduh tabel rekomendasi (CSV)",
         data=result_table.to_csv(index=False).encode("utf-8-sig"),
         file_name="rekomendasi_forecast.csv",
         mime="text/csv",
@@ -1285,6 +1381,12 @@ try:
     st.caption(
         "Metrik ini dihitung pada periode validasi yang dipakai untuk memilih model (7 model inti: Croston-SBA, TSB, SHOS, LightGBM, LightGBM + SHOS, Hurdle baseline, dan Hurdle + SHOS). "
         "Nilai SPEC dirata-ratakan per blok rolling sesuai horizon forecast agar adil lintas panjang deret waktu."
+    )
+    selected_pattern_filter = st.selectbox(
+        "Filter pola permintaan",
+        options=["Semua Pola", "Intermittent", "Lumpy", "Smooth", "Erratic"],
+        index=0,
+        key="evaluation_pattern_filter",
     )
     eval_display = (
         evaluation_matrix[evaluation_matrix["Pola Permintaan"] == selected_pattern_filter]
@@ -1298,42 +1400,6 @@ try:
         file_name="matriks_evaluasi.csv",
         mime="text/csv",
     )
-
-    st.subheader("Uji Signifikansi Statistik Lintas SKU")
-    if len(result_table) >= 5:
-        sig_segment = st.selectbox(
-            "Kelompok SKU untuk uji signifikansi berpasangan",
-            options=[
-                "Semua SKU",
-                "Intermittent + Lumpy",
-                "Smooth + Erratic",
-                "Intermittent",
-                "Lumpy",
-                "Smooth",
-                "Erratic",
-            ],
-            index=0,
-        )
-        sig_table = run_significance_tests(evaluation_matrix, result_table, segment_filter=sig_segment)
-        if sig_table.empty:
-            st.warning(f"Jumlah SKU pada segmen '{sig_segment}' kurang dari 5 sehingga uji Wilcoxon belum dapat dijalankan.")
-        else:
-            show_df(sig_table)
-            st.caption(
-                "Uji Wilcoxon signed-rank dua arah (taraf signifikansi α = 0,05) dan 95% Bootstrap Confidence Interval (1.000 ulangan) "
-                "atas selisih metrik berpasangan (Model A − Model B). Nilai selisih negatif menunjukkan Model A memiliki kesalahan/biaya lebih rendah daripada Model B."
-            )
-            show_download(
-                "Unduh hasil uji signifikansi (CSV)",
-                data=sig_table.to_csv(index=False).encode("utf-8-sig"),
-                file_name="uji_signifikansi_statistik.csv",
-                mime="text/csv",
-            )
-    else:
-        st.info(
-            f"Saat ini terdapat {len(result_table)} SKU valid. Unggah minimal 5 SKU dalam satu berkas untuk mengaktifkan "
-            "uji signifikansi berpasangan Wilcoxon signed-rank dan 95% Bootstrap CI lintas SKU."
-        )
 
     with st.expander("Parameter terbaik model"):
         show_df(pd.DataFrame(tuning_rows))
@@ -1350,9 +1416,13 @@ try:
     )
     adi_caption = f"{selected['adi']:.2f}" if np.isfinite(selected["adi"]) else "∞"
     st.subheader(f"Aktual vs Prediksi: {selected_product} ({selected['demand_pattern']} | ADI={adi_caption}, CV²={selected['cv2']:.2f})")
+    show_last_180 = st.checkbox("Tampilkan 180 periode terakhir saja", value=True)
+    history_start = max(len(selected["dates"]) - 180, 0) if show_last_180 else 0
+    chart_dates = selected["dates"][history_start:]
+    chart_sales = selected["sales"][history_start:]
     figure = go.Figure()
     figure.add_trace(go.Scatter(
-        x=selected["dates"], y=selected["sales"], mode="lines+markers",
+        x=chart_dates, y=chart_sales, mode="lines+markers",
         name="Aktual", line={"color": "#284b63", "width": 2},
     ))
     model_colors = {
@@ -1369,9 +1439,14 @@ try:
         selected_models.append(selected["best_model"])
     for model_name in selected_models:
         color = model_colors[model_name]
+        validation_dates = selected["validation_dates"]
         validation_forecast = selected["validation_predictions"][model_name]
+        if show_last_180:
+            validation_mask = validation_dates >= chart_dates[0]
+            validation_dates = validation_dates[validation_mask]
+            validation_forecast = validation_forecast[validation_mask]
         figure.add_trace(go.Scatter(
-            x=selected["validation_dates"], y=validation_forecast, mode="lines+markers",
+            x=validation_dates, y=validation_forecast, mode="lines+markers",
             name=f"{model_name} - validasi", line={"color": color, "width": 2, "dash": "dot"}, marker={"size": 5},
         ))
         future_forecast = selected["future_predictions"][model_name]

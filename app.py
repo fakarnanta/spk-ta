@@ -976,7 +976,11 @@ st.write("Unggah riwayat penjualan untuk membandingkan model forecast, klasifika
 upload_column, sample_column = st.columns([1.5, 1], gap="large")
 with upload_column:
     st.subheader("Mulai dari data Anda")
-    st.caption("Wajib: Tanggal dan Penjualan. Opsional: Promosi dan ID Produk.")
+    st.caption(
+        "CSV atau Excel. Wajib: Tanggal dan Penjualan; opsional: Promosi dan ID Produk. "
+        "Gunakan satu baris per produk per tanggal dan sediakan minimal 30 periode per SKU. "
+        "Unduh CSV contoh di samping sebagai template."
+    )
     uploaded_file = st.file_uploader("Tarik file CSV atau Excel ke sini", type=["csv", "xlsx"])
 with sample_column:
     st.subheader("Belum punya file?")
@@ -1238,50 +1242,40 @@ try:
         st.stop()
 
     result_table = pd.DataFrame(results)
-    recommendation_widget_key = (
-        "recommendation_table_"
-        + str(int(pd.util.hash_pandas_object(result_table["ID Produk"], index=False).sum()))
-    )
-    stock_values = [0] * len(result_table)
-    editor_state = st.session_state.get(recommendation_widget_key)
-    edited_rows = editor_state["edited_rows"] if editor_state is not None else {}
-    for row_index, changes in edited_rows.items():
-        if "Stok Gudang" in changes:
-            stock_values[int(row_index)] = max(int(changes["Stok Gudang"] or 0), 0)
-
     reorder_points = result_table["Reorder Point"].to_numpy(dtype=int)
-    suggested_orders = np.maximum(reorder_points - np.asarray(stock_values, dtype=int), 0)
-    recommendation_table = pd.DataFrame({
-        "ID Produk": result_table["ID Produk"],
-        "Pola": result_table["Pola Permintaan"],
-        "Model Terpilih": result_table["Model Terbaik"],
-        "Prediksi Terjual": result_table["Rekomendasi Stok"].astype(int),
-        "Stok Pengaman (SS)": result_table["Stok Safety"].astype(int),
-        "Batas Minimum (ROP)": reorder_points,
-        "Stok Gudang": stock_values,
-        "Saran Order": suggested_orders,
-        "Status": np.where(suggested_orders > 0, "Perlu Pesan", "Stok Aman"),
-    })
+    suggested_orders = result_table["Jumlah Pesan"].to_numpy(dtype=int)
+    recommendation_table = (
+        pd.DataFrame({
+            "ID Produk": result_table["ID Produk"],
+            "Pola": result_table["Pola Permintaan"],
+            "Model Terpilih": result_table["Model Terbaik"],
+            "Prediksi Terjual": result_table["Rekomendasi Stok"].astype(int),
+            "Stok Pengaman (SS)": result_table["Stok Safety"].astype(int),
+            "Batas Minimum (ROP)": reorder_points,
+            "Saran Order": suggested_orders,
+        })
+        .sort_values("Saran Order", ascending=False, kind="stable")
+        .reset_index(drop=True)
+    )
 
     metric_columns = st.columns(4)
     metric_columns[0].metric("Total SKU dianalisis", len(result_table))
-    metric_columns[1].metric("SKU perlu reorder", int(np.count_nonzero(suggested_orders)))
+    metric_columns[1].metric("SKU perlu reorder", int((suggested_orders > 0).sum()))
     dominant_model = result_table["Model Terbaik"].mode().iloc[0] if len(result_table) else "-"
     metric_columns[2].metric("Total unit reorder", int(suggested_orders.sum()))
     metric_columns[3].metric("Model paling dominan", dominant_model)
 
     st.subheader("Tabel Rekomendasi")
     st.info(
-        "Cara membaca: Sistem menjumlahkan **Prediksi Terjual** + **Stok Pengaman (SS)** menjadi "
-        "**Batas Minimum (ROP)**. Masukkan jumlah **Stok Gudang** saat ini untuk melihat **Saran Order** "
-        "yang perlu dipesan."
+        "**Asumsi stok gudang: 0.** Sistem menjumlahkan **Prediksi Terjual** + **Stok Pengaman (SS)** "
+        "menjadi **Batas Minimum (ROP)**, sehingga **Saran Order = ROP**. Jika stok aktual tersedia, "
+        "kurangi jumlah tersebut sebelum membuat pesanan. Daftar diurutkan dari Saran Order terbesar."
     )
-    edited_recommendations = st.data_editor(
+    st.data_editor(
         recommendation_table,
         hide_index=True,
         num_rows="fixed",
-        key=recommendation_widget_key,
-        alt="Rekomendasi stok per produk dengan kolom stok gudang yang dapat diedit",
+        alt="Rekomendasi stok per produk",
         disabled=[
             "ID Produk",
             "Pola",
@@ -1290,7 +1284,6 @@ try:
             "Stok Pengaman (SS)",
             "Batas Minimum (ROP)",
             "Saran Order",
-            "Status",
         ],
         column_config={
             "ID Produk": st.column_config.TextColumn(
@@ -1327,35 +1320,14 @@ try:
                 format="%d unit",
                 disabled=True,
             ),
-            "Stok Gudang": st.column_config.NumberColumn(
-                "Stok Gudang",
-                help="Masukkan jumlah stok fisik yang tersedia saat ini di gudang.",
-                min_value=0,
-                step=1,
-                format="%d unit",
-            ),
             "Saran Order": st.column_config.NumberColumn(
                 "Saran Order",
-                help="Jumlah unit yang perlu dipesan: batas minimum dikurangi stok gudang, paling sedikit nol.",
+                help="Jumlah unit yang disarankan untuk dipesan dengan asumsi stok gudang 0.",
                 format="%d unit",
-                disabled=True,
-            ),
-            "Status": st.column_config.TextColumn(
-                "Status",
-                help="Perlu Pesan jika Saran Order lebih dari nol; selain itu Stok Aman.",
                 disabled=True,
             ),
         },
     )
-    current_stock = pd.to_numeric(
-        edited_recommendations["Stok Gudang"], errors="coerce"
-    ).fillna(0).clip(lower=0).astype(int)
-    current_orders = np.maximum(reorder_points - current_stock.to_numpy(), 0)
-    result_table["Butuh Pesan"] = np.where(current_orders > 0, "Ya", "Tidak")
-    result_table["Jumlah Pesan"] = current_orders.astype(int)
-    recommendation_table["Stok Gudang"] = current_stock.to_numpy()
-    recommendation_table["Saran Order"] = current_orders
-    recommendation_table["Status"] = np.where(current_orders > 0, "Perlu Pesan", "Stok Aman")
 
     with st.expander("Lihat Detail Teknis Statistik & Status SHOS"):
         technical_columns = [
